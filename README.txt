@@ -1,38 +1,51 @@
-# NewRepo
-NewRepo
-
----
-
 #!/usr/bin/env python3
 """
-Trace ICD requirements to SSS requirements using Llama 3.1 in Ollama.
+Fast ICD -> SSS traceability with Llama 3.1 in Ollama.
 
-Inputs : ICD.md, SSS.md
-         One requirement per line as "ID: text", or a 2-column markdown table (| ID | Text |).
-Outputs: link.md   - every ICD -> SSS link the model found (IDs checked against the inputs)
-         review.md - ICD reqs with no link, reqs the model skipped, rejected links, unlinked SSS reqs
+Speed-up: instead of sending the whole SSS with every request, each ICD requirement is
+compared only with its most similar SSS requirements (found with an embedding model plus
+keyword overlap). Each request is small, so it takes seconds instead of minutes.
+
+Inputs : ICD.md, SSS.md  ("ID: text" lines or a 2-column markdown table)
+Outputs: link.md, review.md
+Resume : finished ICD requirements are saved in progress.jsonl; re-running skips them.
+         Delete progress.jsonl if you change SSS.md, the prompt, or the model.
 """
 
 import json
+import math
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
+
+try:
+    import numpy as np
+except ImportError:
+    sys.exit("ERROR: numpy is missing. Run: py -m pip install numpy")
 
 # ------------------------------------------------------------------ settings
 ICD_FILE = "ICD.md"
 SSS_FILE = "SSS.md"
 LINK_FILE = "link.md"
 REVIEW_FILE = "review.md"
+PROGRESS_FILE = "progress.jsonl"
 
 OLLAMA_URL = "http://localhost:11434"
-MODEL = "llama3.1:8b"        # use "llama3.1:70b" if your hardware allows; it links more accurately
-NUM_CTX = 32768              # context window requested from Ollama
-ICD_BATCH_SIZE = 8           # ICD requirements per request (smaller = more thorough, slower)
-SSS_CHUNK_TOKENS = 16000     # max estimated tokens of SSS text per request
-TIMEOUT_S = 1800             # seconds to wait for one model response
+MODEL = "llama3.1:8b"
+EMBED_MODEL = "nomic-embed-text"
+
+TOP_K_EMBED = 15      # most similar SSS reqs by meaning, per ICD req
+TOP_K_KEYWORD = 10    # extra SSS reqs by shared technical terms (catches what embeddings miss)
+NUM_CTX = 8192        # small prompts now, so a small context window is enough (and faster)
+WORKERS = 2           # parallel requests; set to 1 if your GPU memory is tight
+MAX_ICD = None        # e.g. 16 for a quick test run; None = all ICD requirements
+TIMEOUT_S = 900
 
 SYSTEM_PROMPT = """You are a spacecraft systems engineer performing requirements traceability between an Interface Control Document (ICD) and Level 4 (L4) unit specifications.
 
@@ -57,7 +70,6 @@ LINKING RULES
 8. Quote short evidence from both requirements (under 20 words each) showing why they link.
 9. Do not summarize, explain your process, or add commentary. Output only the format requested."""
 
-# JSON structure the model is forced to return (Ollama structured output)
 SCHEMA = {
     "type": "object",
     "properties": {
@@ -66,22 +78,23 @@ SCHEMA = {
             "items": {
                 "type": "object",
                 "properties": {
-                    "icd_req_id": {"type": "string"},
                     "spec_req_id": {"type": "string"},
                     "link_type": {"type": "string",
                                   "enum": ["IMPLEMENTS", "DERIVED", "CONSTRAINS", "VERIFIES"]},
                     "confidence": {"type": "string", "enum": ["HIGH", "MEDIUM", "LOW"]},
                     "explanation": {"type": "string"},
                 },
-                "required": ["icd_req_id", "spec_req_id", "link_type", "confidence", "explanation"],
+                "required": ["spec_req_id", "link_type", "confidence", "explanation"],
             },
-        },
-        "unlinked_icd_reqs": {"type": "array", "items": {"type": "string"}},
+        }
     },
-    "required": ["links", "unlinked_icd_reqs"],
+    "required": ["links"],
 }
 
 CONF_RANK = {"LOW": 1, "MEDIUM": 2, "HIGH": 3}
+STOP = {"the", "and", "shall", "for", "with", "from", "that", "this", "are", "all", "any", "each",
+        "per", "not", "than", "when", "which", "will", "its", "into", "only", "such", "have", "has",
+        "been", "being", "used", "use", "must", "may", "can", "between", "within", "via"}
 
 
 # ------------------------------------------------------------------ helpers
@@ -98,7 +111,7 @@ def load_requirements(path: str) -> dict[str, str]:
             cells = [c.strip().replace("\\|", "|")
                      for c in re.split(r"(?<!\\)\|", line.strip("|"))]
             if len(cells) < 2 or set(cells[0]) <= set("-: ") or cells[0].lower() == "id":
-                continue  # separator or header row
+                continue
             rid, text = cells[0], " ".join(cells[1:]).strip()
         else:
             m = re.match(r"^(?:[-*]\s+)?([^\s:|]+)\s*:\s*(.+)$", line)
@@ -114,52 +127,87 @@ def load_requirements(path: str) -> dict[str, str]:
     return reqs
 
 
-def est_tokens(text: str) -> int:
-    return int(len(text) / 3.5) + 1
-
-
-def chunk_by_tokens(reqs: dict[str, str], max_tokens: int) -> list[dict[str, str]]:
-    chunks, cur, size = [], {}, 0
-    for rid, text in reqs.items():
-        t = est_tokens(f"{rid}: {text}")
-        if cur and size + t > max_tokens:
-            chunks.append(cur)
-            cur, size = {}, 0
-        cur[rid] = text
-        size += t
-    if cur:
-        chunks.append(cur)
-    return chunks
+def post(path: str, body: dict) -> dict:
+    req = urllib.request.Request(f"{OLLAMA_URL}{path}",
+                                 data=json.dumps(body).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
+        return json.loads(r.read().decode("utf-8"))
 
 
 def check_ollama() -> None:
     try:
         with urllib.request.urlopen(f"{OLLAMA_URL}/api/tags", timeout=10) as r:
-            models = [m["name"] for m in json.loads(r.read())["models"]]
+            names = {m["name"] for m in json.loads(r.read())["models"]}
     except (urllib.error.URLError, OSError):
-        sys.exit("ERROR: cannot reach Ollama. Start the Ollama app (or run 'ollama serve') and try again.")
-    if MODEL not in models:
-        sys.exit(f"ERROR: model '{MODEL}' not installed. Run: ollama pull {MODEL}")
+        sys.exit("ERROR: cannot reach Ollama. Start the Ollama app and try again.")
+    for m in (MODEL, EMBED_MODEL):
+        if m not in names and f"{m}:latest" not in names:
+            sys.exit(f"ERROR: model '{m}' not installed. Run: ollama pull {m}")
 
 
-def ask_model(icd_batch: dict[str, str], sss_chunk: dict[str, str]) -> dict:
-    icd_text = "\n".join(f"{k}: {v}" for k, v in icd_batch.items())
-    sss_text = "\n".join(f"{k}: {v}" for k, v in sss_chunk.items())
-    user_msg = f"""<ICD_REQUIREMENTS>
-{icd_text}
-</ICD_REQUIREMENTS>
+def embed(texts: list[str], prefix: str) -> "np.ndarray":
+    vecs = []
+    for i in range(0, len(texts), 64):
+        out = post("/api/embed", {"model": EMBED_MODEL,
+                                  "input": [prefix + t for t in texts[i:i + 64]]})
+        vecs.extend(out["embeddings"])
+    m = np.array(vecs, dtype=np.float32)
+    return m / (np.linalg.norm(m, axis=1, keepdims=True) + 1e-9)
+
+
+def terms(text: str) -> set[str]:
+    words = re.findall(r"[a-z0-9]+(?:[-_./][a-z0-9]+)*", text.lower())
+    return {w for w in words if len(w) > 2 and w not in STOP}
+
+
+def build_candidates(icd: dict, todo: list[str], sss: dict) -> dict[str, list[str]]:
+    sss_ids = list(sss)
+    print(f"Embedding {len(sss_ids)} SSS requirements...")
+    sss_vecs = embed([sss[k] for k in sss_ids], "search_document: ")
+    print(f"Embedding {len(todo)} ICD requirements...")
+    icd_vecs = embed([icd[k] for k in todo], "search_query: ")
+    sims = icd_vecs @ sss_vecs.T
+
+    index: dict[str, list[int]] = {}
+    for j, k in enumerate(sss_ids):
+        for w in terms(sss[k]):
+            index.setdefault(w, []).append(j)
+    n = len(sss_ids)
+    idf = {w: math.log((n + 1) / (len(js) + 1)) for w, js in index.items()}
+
+    cands = {}
+    for i, icd_id in enumerate(todo):
+        top = [int(j) for j in np.argsort(-sims[i])[:TOP_K_EMBED]]
+        kw: Counter = Counter()
+        for w in terms(icd[icd_id]):
+            for j in index.get(w, ()):
+                kw[j] += idf[w]
+        for j, _ in kw.most_common(TOP_K_KEYWORD + TOP_K_EMBED):
+            if len(top) >= TOP_K_EMBED + TOP_K_KEYWORD:
+                break
+            if j not in top:
+                top.append(j)
+        cands[icd_id] = [sss_ids[j] for j in top]
+    return cands
+
+
+def ask_model(icd_id: str, icd_text: str, cand: dict[str, str]) -> dict:
+    spec_text = "\n".join(f"{k}: {v}" for k, v in cand.items())
+    user_msg = f"""<ICD_REQUIREMENT>
+{icd_id}: {icd_text}
+</ICD_REQUIREMENT>
 
 TARGET SPEC: SSS
+These are the SSS requirements most likely to be related. Many of them may not apply.
 <SPEC_REQUIREMENTS>
-{sss_text}
+{spec_text}
 </SPEC_REQUIREMENTS>
 
-For each ICD requirement above, list every SSS requirement it links to under "links", following the linking rules.
-Put each ICD requirement that has no applicable SSS requirement in "unlinked_icd_reqs".
-Every one of these {len(icd_batch)} ICD IDs must appear in "links" or in "unlinked_icd_reqs".
+List every SSS requirement above that links to the ICD requirement, following the linking rules.
+If none apply, return an empty "links" list.
 In "explanation", give one or two sentences on why they link, including short quotes (under 20 words) from both requirements.
 Return JSON only."""
-
     body = {
         "model": MODEL,
         "messages": [{"role": "system", "content": SYSTEM_PROMPT},
@@ -168,54 +216,107 @@ Return JSON only."""
         "format": SCHEMA,
         "options": {"temperature": 0, "num_ctx": NUM_CTX},
     }
-    req = urllib.request.Request(f"{OLLAMA_URL}/api/chat",
-                                 data=json.dumps(body).encode("utf-8"),
-                                 headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT_S) as r:
-            data = json.loads(r.read().decode("utf-8"))
-    except (urllib.error.URLError, OSError) as e:
-        print(f"  WARNING: request failed ({e}); skipping this request.")
-        return {"links": [], "unlinked_icd_reqs": []}
-
-    used = data.get("prompt_eval_count", 0)
-    if used >= NUM_CTX * 0.95:
-        print(f"  WARNING: prompt used {used} of {NUM_CTX} tokens; input may have been cut off. "
-              f"Lower SSS_CHUNK_TOKENS or ICD_BATCH_SIZE.")
-    try:
-        return json.loads(data["message"]["content"])
-    except (json.JSONDecodeError, KeyError):
-        print("  WARNING: model returned invalid JSON; skipping this request.")
-        return {"links": [], "unlinked_icd_reqs": []}
+    return json.loads(post("/api/chat", body)["message"]["content"])
 
 
-def run_pair(icd_batch, sss_chunk, links, rejected) -> set[str]:
-    """Run one request, keep valid links, return the ICD IDs the model accounted for."""
-    result = ask_model(icd_batch, sss_chunk)
-    accounted: set[str] = set()
+def process(icd_id: str, icd_text: str, cand_ids: list[str], sss: dict):
+    cand = {k: sss[k] for k in cand_ids}
+    start = time.time()
+    err = ""
+    for _ in range(2):  # one automatic retry
+        try:
+            result = ask_model(icd_id, icd_text, cand)
+            break
+        except (urllib.error.URLError, OSError, json.JSONDecodeError, KeyError) as e:
+            err = str(e)
+    else:
+        return None, err
+
+    best: dict[str, dict] = {}
+    rejected: list[str] = []
     for link in result.get("links", []):
-        icd_id = str(link.get("icd_req_id", "")).strip()
-        sss_id = str(link.get("spec_req_id", "")).strip()
-        if icd_id not in icd_batch or sss_id not in sss_chunk:
-            rejected.append((icd_id, sss_id, "ID not in the text sent to the model"))
+        sid = str(link.get("spec_req_id", "")).strip()
+        if sid not in cand:
+            rejected.append(sid)
             continue
-        accounted.add(icd_id)
-        new = {
-            "type": str(link.get("link_type", "")).upper(),
-            "conf": str(link.get("confidence", "LOW")).upper(),
-            "why": " ".join(str(link.get("explanation", "")).split()),
-        }
-        old = links.get((icd_id, sss_id))
-        if old is None or CONF_RANK.get(new["conf"], 0) > CONF_RANK.get(old["conf"], 0):
-            links[(icd_id, sss_id)] = new
-    unlinked = {str(x).strip() for x in result.get("unlinked_icd_reqs", [])}
-    accounted |= unlinked & set(icd_batch)
-    return accounted
+        rec = {"sss_id": sid,
+               "type": str(link.get("link_type", "")).upper(),
+               "conf": str(link.get("confidence", "LOW")).upper(),
+               "why": " ".join(str(link.get("explanation", "")).split())}
+        if sid not in best or CONF_RANK.get(rec["conf"], 0) > CONF_RANK.get(best[sid]["conf"], 0):
+            best[sid] = rec
+    return {"icd_id": icd_id, "text": icd_text, "links": list(best.values()),
+            "rejected": rejected, "seconds": round(time.time() - start)}, ""
+
+
+def load_progress(icd: dict) -> dict:
+    done = {}
+    p = Path(PROGRESS_FILE)
+    if p.exists():
+        for line in p.read_text(encoding="utf-8").splitlines():
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            k = rec.get("icd_id")
+            if k in icd and rec.get("text") == icd[k]:  # skip if the ICD text has changed
+                done[k] = rec
+    return done
+
+
+def fmt(seconds: float) -> str:
+    m = int(seconds // 60)
+    return f"{m // 60}h{m % 60:02d}m" if m >= 60 else f"{m}m"
 
 
 def md(text: str) -> str:
-    """Make text safe for a markdown table cell."""
     return " ".join(str(text).split()).replace("|", "\\|")
+
+
+def write_outputs(icd_ids, icd, sss, done, failed) -> None:
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    sss_pos = {k: i for i, k in enumerate(sss)}
+    rows = []
+    for k in icd_ids:
+        if k in done:
+            for l in sorted(done[k]["links"], key=lambda x: sss_pos.get(x["sss_id"], 0)):
+                rows.append(f"| {md(k)} | {md(l['sss_id'])} | {md(l['type'])} | "
+                            f"{md(l['conf'])} | {md(l['why'])} |")
+    Path(LINK_FILE).write_text("\n".join([
+        "# ICD to SSS Requirements Links", "",
+        f"Generated {now} with {MODEL}. {len(rows)} links. "
+        "LLM-generated: every link needs engineer review before it goes into the baseline.", "",
+        "| ICD ID | SSS ID | Classification | Confidence | Explanation |",
+        "|---|---|---|---|---|", *rows]) + "\n", encoding="utf-8")
+
+    linked_sss = {l["sss_id"] for k in icd_ids if k in done for l in done[k]["links"]}
+    no_link = [k for k in icd_ids if k in done and not done[k]["links"]]
+    not_done = [k for k in icd_ids if k not in done]
+    rejected = [(k, r) for k in icd_ids if k in done for r in done[k].get("rejected", [])]
+
+    rv = ["# ICD to SSS Traceability Review", "",
+          f"Generated {now} with {MODEL}. Each ICD requirement was compared with up to "
+          f"{TOP_K_EMBED + TOP_K_KEYWORD} candidate SSS requirements chosen by similarity. "
+          "A link to an SSS requirement outside that candidate set would be missed, so spot-check this list.", "",
+          "## ICD requirements with no SSS link", "Confirm each one is truly not applicable to SSS.", "",
+          "| ICD ID | Requirement |", "|---|---|"]
+    rv += [f"| {md(k)} | {md(icd[k])} |" for k in no_link] or ["| (none) | |"]
+    rv += ["", "## ICD requirements not processed", "Failed or not reached yet. Run the script again to continue.", "",
+           "| ICD ID | Reason | Requirement |", "|---|---|---|"]
+    rv += [f"| {md(k)} | {md(failed.get(k, 'not reached'))} | {md(icd[k])} |" for k in not_done] \
+          or ["| (none) | | |"]
+    rv += ["", "## Links rejected because the SSS ID was not in the candidates sent", "",
+           "| ICD ID | SSS ID returned |", "|---|---|"]
+    rv += [f"| {md(k)} | {md(r)} |" for k, r in rejected] or ["| (none) | |"]
+    rv += ["", "## SSS requirements not linked to any ICD requirement",
+           "For information only; meaningful once all ICD requirements are processed.", "",
+           "| SSS ID | Requirement |", "|---|---|"]
+    rv += [f"| {md(k)} | {md(v)} |" for k, v in sss.items() if k not in linked_sss] or ["| (none) | |"]
+    Path(REVIEW_FILE).write_text("\n".join(rv) + "\n", encoding="utf-8")
+
+    print(f"\n{len(rows)} links -> {LINK_FILE}")
+    print(f"No link: {len(no_link)} | not processed: {len(not_done)} | "
+          f"rejected IDs: {len(rejected)} -> {REVIEW_FILE}")
 
 
 # ------------------------------------------------------------------ main
@@ -223,77 +324,43 @@ def main() -> None:
     check_ollama()
     icd = load_requirements(ICD_FILE)
     sss = load_requirements(SSS_FILE)
-    icd_ids = list(icd)
-    sss_chunks = chunk_by_tokens(sss, SSS_CHUNK_TOKENS)
-    n_batches = -(-len(icd_ids) // ICD_BATCH_SIZE)
-    print(f"Loaded {len(icd)} ICD reqs and {len(sss)} SSS reqs "
-          f"({len(sss_chunks)} SSS chunk(s), {n_batches} ICD batch(es))\n")
+    icd_ids = list(icd)[:MAX_ICD] if MAX_ICD else list(icd)
 
-    links: dict[tuple[str, str], dict] = {}
-    rejected: list[tuple[str, str, str]] = []
-    skipped: dict[str, list[int]] = {}
+    done = load_progress(icd)
+    todo = [k for k in icd_ids if k not in done]
+    print(f"{len(icd_ids)} ICD reqs, {len(sss)} SSS reqs. "
+          f"{len(icd_ids) - len(todo)} already done, {len(todo)} to go.\n")
 
-    total, step = len(sss_chunks) * n_batches, 0
-    for ci, chunk in enumerate(sss_chunks, 1):
-        for bi in range(0, len(icd_ids), ICD_BATCH_SIZE):
-            step += 1
-            batch = {k: icd[k] for k in icd_ids[bi:bi + ICD_BATCH_SIZE]}
-            print(f"[{step}/{total}] SSS chunk {ci}, ICD {icd_ids[bi]} .. {list(batch)[-1]}")
-            accounted = run_pair(batch, chunk, links, rejected)
+    failed: dict[str, str] = {}
+    if todo:
+        cands = build_candidates(icd, todo, sss)
+        print(f"\nLinking with {MODEL} ({WORKERS} worker(s)). Press Ctrl+C to stop; progress is saved.\n")
+        start, count = time.time(), 0
+        pool = ThreadPoolExecutor(max_workers=WORKERS)
+        try:
+            with open(PROGRESS_FILE, "a", encoding="utf-8") as prog:
+                futures = {pool.submit(process, k, icd[k], cands[k], sss): k for k in todo}
+                for fut in as_completed(futures):
+                    k = futures[fut]
+                    rec, err = fut.result()
+                    count += 1
+                    if rec is None:
+                        failed[k] = err
+                        msg = f"FAILED ({err})"
+                    else:
+                        done[k] = rec
+                        prog.write(json.dumps(rec) + "\n")
+                        prog.flush()
+                        msg = f"{len(rec['links'])} link(s), {rec['seconds']}s"
+                    eta = (time.time() - start) / count * (len(todo) - count)
+                    print(f"[{count}/{len(todo)}] {k}: {msg} | about {fmt(eta)} left", flush=True)
+            pool.shutdown()
+        except KeyboardInterrupt:
+            print("\nStopping (finishing requests already in progress)... "
+                  "Run the script again to continue where it left off.")
+            pool.shutdown(wait=False, cancel_futures=True)
 
-            # Retry any ICD requirement the model ignored, one at a time
-            for k in (k for k in batch if k not in accounted):
-                print(f"  retrying skipped ICD req {k}")
-                if k not in run_pair({k: icd[k]}, chunk, links, rejected):
-                    skipped.setdefault(k, []).append(ci)
-
-    # ---------- link.md
-    icd_pos = {k: i for i, k in enumerate(icd_ids)}
-    sss_pos = {k: i for i, k in enumerate(sss)}
-    ordered = sorted(links.items(), key=lambda kv: (icd_pos[kv[0][0]], sss_pos[kv[0][1]]))
-    now = datetime.now().strftime("%Y-%m-%d %H:%M")
-
-    out = [
-        "# ICD to SSS Requirements Links", "",
-        f"Generated {now} with {MODEL}. {len(ordered)} links. "
-        "LLM-generated: every link needs engineer review before it goes into the baseline.", "",
-        "| ICD ID | SSS ID | Classification | Confidence | Explanation |",
-        "|---|---|---|---|---|",
-    ]
-    out += [f"| {md(i)} | {md(s)} | {md(v['type'])} | {md(v['conf'])} | {md(v['why'])} |"
-            for (i, s), v in ordered]
-    Path(LINK_FILE).write_text("\n".join(out) + "\n", encoding="utf-8")
-
-    # ---------- review.md
-    linked_icd = {i for i, _ in links}
-    linked_sss = {s for _, s in links}
-    no_link = [k for k in icd_ids if k not in linked_icd and k not in skipped]
-
-    rv = ["# ICD to SSS Traceability Review", "", f"Generated {now} with {MODEL}.", ""]
-    rv += ["## ICD requirements with no SSS link",
-           "Confirm each one is truly not applicable to SSS.", "",
-           "| ICD ID | Requirement |", "|---|---|"]
-    rv += [f"| {md(k)} | {md(icd[k])} |" for k in no_link] or ["| (none) | |"]
-
-    rv += ["", "## ICD requirements the model skipped even after retry",
-           "These were never evaluated against the listed SSS chunk(s). Re-run or review manually.", "",
-           "| ICD ID | SSS chunk(s) | Requirement |", "|---|---|---|"]
-    rv += [f"| {md(k)} | {', '.join(map(str, c))} | {md(icd[k])} |" for k, c in skipped.items()] \
-          or ["| (none) | | |"]
-
-    rv += ["", "## Links rejected because an ID did not exist in the input", "",
-           "| ICD ID returned | SSS ID returned | Reason |", "|---|---|---|"]
-    rv += [f"| {md(i)} | {md(s)} | {md(r)} |" for i, s, r in rejected] or ["| (none) | | |"]
-
-    rv += ["", "## SSS requirements not linked to any ICD requirement",
-           "For information: not every SSS requirement needs an ICD parent.", "",
-           "| SSS ID | Requirement |", "|---|---|"]
-    rv += [f"| {md(k)} | {md(v)} |" for k, v in sss.items() if k not in linked_sss] or ["| (none) | |"]
-    Path(REVIEW_FILE).write_text("\n".join(rv) + "\n", encoding="utf-8")
-
-    print(f"\nDone. {len(ordered)} links -> {LINK_FILE}")
-    print(f"ICD reqs with no link: {len(no_link)} | skipped by model: {len(skipped)} | "
-          f"rejected links: {len(rejected)} -> {REVIEW_FILE}")
+    write_outputs(icd_ids, icd, sss, done, failed)
 
 
 if __name__ == "__main__":
